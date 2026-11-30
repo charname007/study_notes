@@ -29,6 +29,188 @@ tags: [概念, 训练技巧, 显存, 数值精度]
 
 **这就是为什么 bf16 不需要 loss scaling。**[1]
 
+## autocast 与 GradScaler 分别是什么
+
+**它们是两个独立的模块，解决两个不同的问题。** PyTorch 官方原话：「`torch.autocast` 和 `torch.amp.GradScaler` 是**模块化的**，可以按需单独使用。」[1]
+
+| | `autocast` | `GradScaler` |
+|---|---|---|
+| **解决什么** | 哪个算子用什么精度 | 梯度太小会不会丢 |
+| **作用位置** | **前向**（含 loss） | **反向 + 优化器步** |
+| **是不是必须** | 核心机制 | **只有 fp16 需要** |
+| **bf16 时** | ✅ 要用 | ❌ **不需要** |
+
+### 一句话区分
+
+> **`autocast` 管「用不用半精度」，`GradScaler` 管「半精度会不会算坏」。**
+
+## `autocast`：自动给每个算子挑精度
+
+### 它做什么
+
+`torch.amp` 的定位很明确：[1]
+
+> 有些算子（如 linear、conv）在低精度下**快得多**；另一些算子（如归约类）**常需要 float32 的动态范围**。混合精度就是**给每个算子匹配它合适的 dtype**。
+
+### 三档精度策略
+
+`autocast` 内部维护**算子白名单**，分三类处理：[1]
+
+| 策略 | 含义 | 典型算子 |
+|---|---|---|
+| **转 fp16** | 这些算子 fp16 又快又稳 | `conv1d/2d/3d`、`linear`、`matmul`、`mm`、`bmm`、`addmm`、`GRUCell`、`LSTMCell`、`prelu` |
+| **强制 fp32** | 数值敏感，必须高精度 | `softmax`、`log_softmax`、`layer_norm`、`group_norm`、`exp`、`log`、`pow`、`sum`、`norm`、`**cross_entropy**`、`mse_loss`、`kl_div`、`nll_loss`、`binary_cross_entropy_with_logits`、`cdist`、`cosine_similarity` |
+| **按最宽输入** | 不需要特定精度，但要求输入 dtype 一致 | `addcdiv`、`addcmul`、`atan2`、`bilinear`、`cross`、`dot`、`grid_sample`、`scatter_add`、`tensordot` |
+
+**这张表解释了两件事**：
+
+- **为什么 loss 天然在 fp32 算**：`cross_entropy`、`mse_loss` 全都在 fp32 名单里 → **你不需要手动转，autocast 已处理**
+- **为什么 BN 在 fp32**：`group_norm`、`layer_norm` 在名单里（BN 本身也有专门处理）
+
+### 三个必须知道的限制
+
+**① 只对 out-of-place 算子生效** [1]
+
+> 只有 out-of-place 算子和 Tensor 方法才会走 autocast。in-place 变体和显式传 `out=...` 的调用**允许在 autocast 区域内，但不会做精度转换**。
+
+```python
+a.addmm(b, c)          # ✅ 会 autocast
+a.addmm_(b, c)         # ❌ 不会
+a.addmm(b, c, out=d)   # ❌ 不会
+```
+
+**② 不要手动 `.half()`** [1]
+
+> 进入 autocast 区域时，张量可以是任意类型。**使用 autocasting 时不应该对模型或输入调用 `half()` 或 `bfloat16()`。**
+
+**③ 只包前向** [1]
+
+> `autocast` **只应包住网络的前向传播（含 loss 计算）**。**不推荐在 autocast 下做反向传播。**
+
+反向会自动沿用前向时该算子选的精度。
+
+### 一个会直接报错的坑
+
+**`binary_cross_entropy` 在 autocast 区域会抛异常。** [1]
+
+原因：它的反向梯度可能超出 fp16 表示范围（前向输入是 fp16，反向梯度就必须也是 fp16，转 fp32 前向也没用，因为要转回去）。
+
+**解法**：用 `binary_cross_entropy_with_logits` / `BCEWithLogitsLoss`，把 sigmoid 和 BCE 合并 —— 这个**是安全可 autocast 的**。[1]
+
+> 这条对你的 STISR 有直接意义：如果你有像素级的 BCE 损失（比如二值 mask），必须换成 `_with_logits` 版本。
+
+## `GradScaler`：给梯度加一个安全的放大倍数
+
+### 它做什么
+
+PyTorch 的定义：[1]
+
+> 如果某个算子的前向是 float16 输入，那么它的反向就会产生 float16 梯度。**幅度小的梯度在 float16 里无法表示，会被刷成零（underflow），于是对应参数的更新就丢失了。**
+
+`GradScaler` 就是**把 loss 乘一个 scale、让梯度整体放大到安全区、反传后再除回来**。
+
+### 它做了四件事
+
+| 调用 | 内部动作 |
+|---|---|
+| `scaler.scale(loss)` | loss × scale |
+| `scaler.scale(loss).backward()` | 反传得到**放大的**梯度 |
+| `scaler.step(optimizer)` | **① 反缩放 ② 检查 Inf/NaN ③ 无问题才 `optimizer.step()`** |
+| `scaler.update()` | 根据是否溢出**调整 scale** |
+
+**注意 `scaler.step()` 干了三件事**，这是它不能换成 `optimizer.step()` 的原因——**用后者就绕过了 NaN 检测**。
+
+### 动态调整逻辑
+
+| 情况 | 动作 |
+|---|---|
+| 梯度含 Inf/NaN | **scale 减半（×0.5），跳过本次更新** |
+| 连续 2000 次无溢出 | **scale 翻倍（×2）** |
+
+这就是它叫「**动态**」的原因：自动贴住「不溢出前提下的最高 scale」，最大化利用 fp16 的动态范围。
+
+### 为什么 bf16 不需要它
+
+| | fp16 | bf16 |
+|---|---|---|
+| 最小正规数 | $6.1\times10^{-5}$ | $1.18\times10^{-38}$ |
+| 最大有限值 | $6.55\times10^{4}$ | $3.39\times10^{38}$ |
+| **需要 GradScaler** | ✅ | ❌ |
+
+**bf16 的指数位与 fp32 相同**，梯度再小也不会下溢、再大也不会轻易上溢。
+
+官方原文佐证：**CPU 上用 bf16 做混合精度「只需要 `torch.autocast`」**。[1]
+
+## 两者为什么是分开的
+
+这是个好问题。答案是**职责边界清晰**：
+
+| | 管什么 | 不管什么 |
+|---|---|---|
+| `autocast` | 前向里**每个算子的 dtype** | 梯度会不会下溢 |
+| `GradScaler` | 反向/优化器步的**数值安全** | 哪个算子用什么精度 |
+
+**分开的三个好处**：
+
+1. **bf16 场景可以只用 autocast**（省掉一个组件）
+2. **推理时只用 autocast**（没有反向，不需要 scaler）
+3. **可以单独用 GradScaler**（比如手动管理精度时）
+
+**推理的标准写法就是只有 autocast**：
+
+```python
+model.eval()
+with torch.no_grad(), autocast(device_type='cuda', dtype=torch.float16):
+    out = model(x)
+# 不需要 GradScaler —— 没有反向
+```
+
+## 完整的训练模板
+
+```python
+scaler = GradScaler()          # 只在 fp16 需要
+
+for x, y in loader:
+    optimizer.zero_grad()
+
+    # autocast 只包前向（含 loss）
+    with autocast(device_type='cuda', dtype=torch.float16):
+        out  = model(x)
+        loss = loss_fn(out, y)
+
+    scaler.scale(loss).backward()          # 放大后反传
+
+    scaler.unscale_(optimizer)             # 反缩放（若要做 clip）
+    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)
+
+    scaler.step(optimizer)                 # 检查 NaN + 条件 step
+    scaler.update()                        # 调整 scale
+```
+
+**如果用 bf16，去掉 `scaler` 相关的三行，直接 `loss.backward()` + `optimizer.step()`。**
+
+```python
+# bf16 版本 —— 简洁得多
+for x, y in loader:
+    optimizer.zero_grad()
+    with autocast(device_type='cuda', dtype=torch.bfloat16):
+        out  = model(x)
+        loss = loss_fn(out, y)
+    loss.backward()
+    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)
+    optimizer.step()
+```
+
+## 一张对照表
+
+| 场景 | autocast | GradScaler |
+|---|---|---|
+| **fp16 训练** | ✅ | ✅ **必须** |
+| **bf16 训练**（Ampere+） | ✅ | ❌ 不需要 |
+| **fp16 推理** | ✅ | ❌ 无反向 |
+| **bf16 推理** | ✅ | ❌ |
+| **纯 fp32** | ❌ | ❌ |
+
 ## 副作用一：梯度下溢（最主要）
 
 梯度小于 $6.1\times10^{-5}$ 时，在 fp16 里就**掉进次正规区（精度极差）**，小于 $5.96\times10^{-8}$ 直接**刷成 0**。
