@@ -102,6 +102,77 @@ $$\mathbb{E}[\max_{1\le i\le K} X_i] - \mu \;\approx\; \sigma\sqrt{2\ln K}$$
 
 **实践含义**：如果你用 `patience` 早停，**别直接把目标指标当早停信号**（容易停太早），用更稳的验证 loss 更保险。
 
+## 那「每个 epoch 都存」呢？这是第三个选项
+
+best 和 last 是**保存策略**，而「每个 epoch 都存」是**保存频率**——它是另一条轴。
+
+### 成本实算
+
+一个 checkpoint 含「权重 + 优化器 $m,v$」= 3 份参数量：
+
+| 模型规模 | 仅权重 | +优化器（fp32） | ×100 epoch |
+|---|---|---|---|
+| TATT 14.9M | 0.06 GB | 0.17 GB | **16.7 GB** |
+| MPGTSRN 29.95M | 0.11 GB | 0.33 GB | **33.5 GB** |
+| Swin-B 88M | 0.33 GB | 0.98 GB | **98.3 GB** |
+| ViT-L 307M | 1.14 GB | 3.43 GB | **343 GB** |
+
+**你的 STISR 场景（15~30M、100 epoch）**：
+
+| 策略 | 磁盘 |
+|---|---|
+| 每 epoch 存（仅权重） | 6~11 GB |
+| 每 epoch 存（含优化器） | 17~34 GB |
+| **每 5 epoch 存（含优化器）** | 3~7 GB |
+| 只存 best + last | < 1 GB |
+
+**还有被忽略的一项：I/O 时间。** 每个 epoch 写几 GB 会**直接拖慢训练**——尤其在你共享存储或机械硬盘时。
+
+### 关键发现：post-hoc 选择确实优于在线选 best
+
+有工作专门证明了这个（2024）：[8]
+
+> **post-hoc 变换（SWA、ensembling、温度缩放）会让性能趋势发生反转**——这叫 **post-hoc reversal**，在**高噪声设置下尤其明显**。
+
+具体：**基准模型早期严重过拟合时，ensembling 和 SWA 反而更偏好训练更久的模型**。[8]
+
+**因此他们提出 post-hoc selection：用 post-hoc 指标指导早停和 checkpoint 选择。**
+
+结果：
+- 多数数据集上 **post-hoc 选择优于「在线挑 best」**，常常有 **>2× 的改善**
+- 在 LLM 指令微调数据集上，MMR 提升 **>1.5×**（对比 naive 选择）[8]
+
+> **这就是「每个 epoch 都存」的核心价值**——它让你能做 post-hoc 选择，而不必在训练时就锁死 best。
+
+### 但你不必存全部：三种省盘替代方案
+
+| 方案 | 做法 | 存多少 |
+|---|---|---|
+| **post-hoc 选 best** | 全存，跑完再挑 | ❌ 最贵 |
+| **SWA / checkpoint averaging** | 只存**后 1/3**的 epoch，取平均 | 中 |
+| **EMA / LAWA** | **在线维护滑动平均**，只需 1 份 buffer | ✅ **最省** |
+
+**关键实践结论（来自 NMT 的复评）**：[9]
+
+> 平均值**只在「后期、兼容、同一轨迹」的 checkpoint 上有效**。训练早期的不稳定快照混进来会**拉低**性能。
+
+LLM 预训练的实践是**从训练 10%~15% 之后才开始平均**。[9]
+
+**而且**：加权平均、梯度辅助插值、开发集优化插值权重，**都没有明显优于简单均匀平均**。[9]
+
+> 所以别过度设计——**均匀平均就够**。
+
+### 一个反直觉的点：checkpoint averaging ≠ ensemble
+
+| | 产物 | 推理成本 |
+|---|---|---|
+| **权重平均**（SWA/EMA） | **一个模型** | ✅ 与单模型相同 |
+| **预测集成**（checkpoint ensemble） | 多个模型投票 | ❌ 与模型数成正比 |
+
+有实验显示 checkpoint ensemble 效果更好，但代价是**多次前向**；而权重平均在 CIFAR-10 上**反而有害**。[9]
+
+**如果你只是想让指标好看一点又不想加推理成本 → 选权重平均（EMA）。**
+
 ## 那该怎么选：按场景
 
 | 场景 | 存什么 |
@@ -165,3 +236,5 @@ EMA（指数滑动平均）常常比瞬时权重更稳，且天然抵抗①里�
 [5] https://docs.nvidia.com/nemo-framework/user-guide/25.02/nemo-2.0/features/logging.html — NeMo `ModelCheckpoint` 的 `save_best_model` / `save_last` / `save_top_k`
 [6] https://deepwiki.com/cnstark/easytorch/7.1-checkpoint-management — `save_model` vs `save_best_model` 的字段差异
 [7] https://forgather.readthedocs.io/en/latest/checkpointing/user_guide/ — 完整 checkpoint 应含六类状态（权重/优化器/LR/进度/数据位置/RNG）
+[8] https://arxiv.org/abs/2404.07815 — Ranjan et al. 2024, Post-Hoc Reversal: Are We Selecting Models Prematurely?（post-hoc 选择优于在线选 best，常 >2×；LLM 指令微调 >1.5× MMLU）
+[9] https://arxiv.org/pdf/2502.06761 — When, Where and Why to Average Weights?（SWA/EMA/LAWA；后期兼容 checkpoint 才有效；均匀平均已足够；权重平均 vs 预测集成的成本差异）
